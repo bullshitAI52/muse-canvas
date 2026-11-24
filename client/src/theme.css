@@ -55,3 +55,24 @@
 .node-body textarea {
   field-sizing: content;
 }
+
+/* 手机模式（纵向流）：控件放大到单手可点——最小点击高度 44px，
+   输入框与按钮字号加大。仅作用于 .flow-big 容器内，不影响自由画布。 */
+.flow-big button,
+.flow-big select,
+.flow-big input:not([type="file"]) {
+  min-height: 44px;
+}
+
+.flow-big button {
+  font-size: 14px;
+}
+
+.flow-big select,
+.flow-big textarea {
+  font-size: 16px;
+}
+
+.flow-big textarea {
+  min-height: 96px;
+}

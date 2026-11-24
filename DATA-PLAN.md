@@ -35,6 +35,11 @@
 - **Ordering**: projects by updated_at desc; history newest first; canvas node/edge order as saved
 - **Time semantics**: created_at/updated_at are creation instants rendered viewer-local
 
+## View modes （手机模式， 2026-11-25 edit)
+- The canvas document is unchanged: 手机模式 (flow) and 自由画布 (canvas) are two layouts over the same nodes/edges JSON; switching never rewrites node data or edges.
+- Flow order is a stable topological sort of the edge graph, rendered as full-width cards with ↓ flow arrows; node bodies (upload/preview/role, LLM edit+Run, generate params, output results) are shared components, enlarged via a `.flow-big` CSS scope (≥44px tap targets, 16px inputs).
+- Mode choice is per-project UI state in `localStorage` (`wf-mode-<projectId>`), not server data; default is flow below 640px width, canvas otherwise. On narrow screens the free canvas opens framed on the first 3 flow-ordered nodes (min scale 0.5) instead of a fit-all micro view.
+
 ## Rejected approaches
 - **Tried**: probe ctx.tool.generate_media directly via probe-ctx
   **Why rejected**: not available in probe mode by design; deferred to verifying the built artifact's runGenerate action, which is the real path anyway

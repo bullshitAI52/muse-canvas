@@ -20,6 +20,10 @@ type ReactNode,
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { bytesToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
 
 // ------------------------------------------------------------------ types
 
@@ -83,6 +87,13 @@ const NODE_W: Record<NodeType, number> = {
   llm: 348,
   generate: 328,
   output: 308,
+};
+/** Rough rendered heights, used only for framing math. */
+const NODE_H: Record<NodeType, number> = {
+  image: 280,
+  llm: 620,
+  generate: 540,
+  output: 240,
 };
 const TYPE_LABEL: Record<NodeType, string> = {
   image: "IMAGE 参考图",
@@ -150,8 +161,13 @@ function serialize(doc: CanvasDoc, viewport: Viewport): string {
   return JSON.stringify({ nodes: doc.nodes, edges: doc.edges, viewport });
 }
 
-/** Viewport that frames every node inside a w×h canvas area. */
-function computeFit(nodes: WFNode[], w: number, h: number): Viewport {
+/** Viewport that frames the given nodes inside a w×h canvas area. */
+function computeFit(
+  nodes: WFNode[],
+  w: number,
+  h: number,
+  minK = 0.1,
+): Viewport {
   if (nodes.length === 0 || w <= 0 || h <= 0) return { x: 0, y: 0, k: 1 };
   let minX = Infinity,
     minY = Infinity,
@@ -161,16 +177,59 @@ function computeFit(nodes: WFNode[], w: number, h: number): Viewport {
     minX = Math.min(minX, n.x);
     minY = Math.min(minY, n.y);
     maxX = Math.max(maxX, n.x + NODE_W[n.type]);
-    maxY = Math.max(maxY, n.y + 320);
+    maxY = Math.max(maxY, n.y + NODE_H[n.type]);
   }
   const bw = Math.max(1, maxX - minX);
   const bh = Math.max(1, maxY - minY);
-  const k = Math.max(0.1, Math.min(1.4, (w - 48) / bw, (h - 48) / bh));
+  const k = Math.max(minK, Math.min(1.4, (w - 48) / bw, (h - 48) / bh));
   return {
     k,
     x: (w - bw * k) / 2 - minX * k,
     y: (h - bh * k) / 2 - minY * k,
   };
+}
+
+/** Nodes in workflow order: topological by edges, stable by canvas order. */
+function flowOrder(nodes: WFNode[], edges: WFEdge[]): WFNode[] {
+  const ids = new Set(nodes.map((n) => n.id));
+  const indeg = new Map<string, number>(nodes.map((n) => [n.id, 0]));
+  for (const e of edges) {
+    if (ids.has(e.from) && ids.has(e.to)) {
+      indeg.set(e.to, (indeg.get(e.to) ?? 0) + 1);
+    }
+  }
+  const remaining = [...nodes];
+  const out: WFNode[] = [];
+  while (remaining.length > 0) {
+    const idx = remaining.findIndex((n) => (indeg.get(n.id) ?? 0) === 0);
+    const next = idx >= 0 ? remaining.splice(idx, 1)[0] : remaining.shift();
+    if (!next) break;
+    out.push(next);
+    for (const e of edges) {
+      if (e.from === next.id && indeg.has(e.to)) {
+        indeg.set(e.to, (indeg.get(e.to) ?? 1) - 1);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The viewport a project opens with. Wide screens frame the whole workflow;
+ * a phone-width canvas frames only the first few nodes (in workflow order)
+ * at a readable scale, so text stays legible and controls stay tappable
+ * instead of shrinking everything to a fit-all percentage.
+ */
+function initialFit(
+  nodes: WFNode[],
+  edges: WFEdge[],
+  w: number,
+  h: number,
+): Viewport {
+  if (w < 640 && nodes.length > 3) {
+    return computeFit(flowOrder(nodes, edges).slice(0, 3), w, h, 0.5);
+  }
+  return computeFit(nodes, w, h);
 }
 
 // ------------------------------------------------------------- image utils
@@ -497,6 +556,7 @@ function LlmNodeBody({
         <span className="font-mono text-[11px] tracking-wide text-[#9aa3b2]">INPUT · 你的要求（用图1、图2…指代连入的参考图）</span>
         <textarea
           aria-label="LLM 输入要求"
+          {...FIELDS.runLLM.input}
           className={`${ta} mt-1 max-h-44 min-h-20`}
           value={data.input}
           placeholder="例如：图1是人物身份参考，图2只参考站姿，图3参考场景与光线…"
@@ -507,6 +567,7 @@ function LlmNodeBody({
         <span className="font-mono text-[11px] tracking-wide text-[#9aa3b2]">SYSTEM · 系统提示词（可留空用默认）</span>
         <textarea
           aria-label="LLM 系统提示词"
+          {...FIELDS.runLLM.system}
           className={`${ta} mt-1 max-h-28 min-h-12`}
           value={data.system}
           placeholder="留空则使用默认的提示词专家设定"
@@ -558,6 +619,7 @@ function GenerateNodeBody({
         <span className="font-mono text-[11px] tracking-wide text-[#9aa3b2]">PROMPTS · 实际生图提示词</span>
         <textarea
           aria-label="生图提示词"
+          {...FIELDS.runGenerate.prompt}
           className={`${ta} mt-1 max-h-44 min-h-20`}
           value={data.prompts}
           placeholder="直接写提示词，或先跑相连的 LLM 节点自动填入"
@@ -721,7 +783,13 @@ export function App() {
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
+  const [renameError, setRenameError] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  // "flow" = 手机模式 (vertical full-width card stream); "canvas" = 自由画布.
+  // Narrow screens default to flow; the choice is remembered per project.
+  const [viewMode, setViewMode] = useState<"flow" | "canvas">(() =>
+    typeof window !== "undefined" && window.innerWidth < 640 ? "flow" : "canvas",
+  );
 
   const containerRef = useRef<HTMLDivElement>(null);
   const loadedForRef = useRef<number | null>(null);
@@ -731,6 +799,47 @@ export function App() {
   docRef.current = doc;
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
+  const modeRef = useRef(viewMode);
+  modeRef.current = viewMode;
+  // True once the user pans/zooms/fits the canvas themselves this session;
+  // until then, switching into canvas mode re-frames with initialFit.
+  const viewportTouchedRef = useRef(false);
+
+  // ---------------------------------------------------------- view mode
+  const setMode = useCallback(
+    (mode: "flow" | "canvas") => {
+      setViewMode(mode);
+      setPendingFrom(null);
+      if (projectId !== null) {
+        localStorage.setItem(`wf-mode-${projectId}`, mode);
+      }
+      if (mode === "canvas" && !viewportTouchedRef.current) {
+        // The canvas may have been unmounted (or never framed) while in
+        // flow mode — frame it readably once it exists.
+        requestAnimationFrame(() => {
+          const el = containerRef.current;
+          const d = docRef.current;
+          if (el && d) {
+            setViewport(
+              initialFit(d.nodes, d.edges, el.clientWidth, el.clientHeight),
+            );
+          }
+        });
+      }
+    },
+    [projectId],
+  );
+
+  // Restore the remembered mode for this project, else default by width.
+  useEffect(() => {
+    if (projectId === null) return;
+    const saved = localStorage.getItem(`wf-mode-${projectId}`);
+    if (saved === "flow" || saved === "canvas") {
+      setMode(saved);
+    } else {
+      setMode(window.innerWidth < 640 ? "flow" : "canvas");
+    }
+  }, [projectId, setMode]);
 
   // ------------------------------------------------------------ projects
   const projectsQuery = useQuery({
@@ -784,11 +893,12 @@ export function App() {
     if (loadedForRef.current === projectId) return;
     const parsed = parseCanvas(canvasQuery.data.canvas);
     setDoc(parsed);
-    // Open framed on the whole workflow so every node is reachable at once,
-    // especially on a phone-width canvas.
+    // Open framed on the workflow. On a phone-width canvas, frame only the
+    // first few nodes at a readable scale instead of shrinking everything
+    // to an unreadable fit-all percentage.
     const el = containerRef.current;
     const fit = el
-      ? computeFit(parsed.nodes, el.clientWidth, el.clientHeight)
+      ? initialFit(parsed.nodes, parsed.edges, el.clientWidth, el.clientHeight)
       : parsed.viewport;
     setViewport(fit);
     setPendingFrom(null);
@@ -849,15 +959,30 @@ export function App() {
 
   const addNode = useCallback(
     (type: NodeType) => {
-      const el = containerRef.current;
-      const v = viewportRef.current;
-      const cx = el ? el.clientWidth / 2 : 300;
-      const cy = el ? el.clientHeight / 2 : 300;
+      let x: number;
+      let y: number;
+      if (modeRef.current === "flow") {
+        // In flow mode, stack the new node below the existing ones so it
+        // lands at the end of the vertical stream (and sensibly on canvas).
+        const d = docRef.current;
+        x = 24;
+        y =
+          d && d.nodes.length > 0
+            ? Math.max(...d.nodes.map((n) => n.y + NODE_H[n.type])) + 40
+            : 24;
+      } else {
+        const el = containerRef.current;
+        const v = viewportRef.current;
+        const cx = el ? el.clientWidth / 2 : 300;
+        const cy = el ? el.clientHeight / 2 : 300;
+        x = (cx - v.x) / v.k - NODE_W[type] / 2 + Math.random() * 30;
+        y = (cy - v.y) / v.k - 80 + Math.random() * 30;
+      }
       const node: WFNode = {
         id: newId(type),
         type,
-        x: (cx - v.x) / v.k - NODE_W[type] / 2 + Math.random() * 30,
-        y: (cy - v.y) / v.k - 80 + Math.random() * 30,
+        x,
+        y,
         data: defaultData(type),
       };
       setDoc((prev) => (prev ? { ...prev, nodes: [...prev.nodes, node] } : prev));
@@ -1207,6 +1332,7 @@ export function App() {
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     }
     if (pinchRef.current && pointersRef.current.size === 2 && rect) {
+      viewportTouchedRef.current = true;
       const pts = [...pointersRef.current.values()];
       const a = pts[0];
       const b = pts[1];
@@ -1225,6 +1351,7 @@ export function App() {
     }
 
     if (panRef.current) {
+      viewportTouchedRef.current = true;
       const pan = panRef.current;
       setViewport((v) => ({
         ...v,
@@ -1248,6 +1375,7 @@ export function App() {
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      viewportTouchedRef.current = true;
       const rect = el.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
@@ -1260,18 +1388,20 @@ export function App() {
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [viewMode]);
 
   const fitView = useCallback(() => {
     const el = containerRef.current;
     const d = docRef.current;
     if (!el || !d) return;
+    viewportTouchedRef.current = true;
     setViewport(computeFit(d.nodes, el.clientWidth, el.clientHeight));
   }, []);
 
   const zoomBy = (factor: number) => {
     const el = containerRef.current;
     if (!el) return;
+    viewportTouchedRef.current = true;
     const mx = el.clientWidth / 2;
     const my = el.clientHeight / 2;
     const v = viewportRef.current;
@@ -1427,8 +1557,14 @@ export function App() {
     const el = containerRef.current;
     const cx = el ? el.clientWidth / 2 : 300;
     const cy = el ? el.clientHeight / 2 : 300;
-    const baseX = (cx - v.x) / v.k;
-    const baseY = (cy - v.y) / v.k;
+    const flow = modeRef.current === "flow";
+    const d0 = docRef.current;
+    const baseX = flow ? 24 : (cx - v.x) / v.k;
+    const baseY = flow
+      ? d0 && d0.nodes.length > 0
+        ? Math.max(...d0.nodes.map((n) => n.y + NODE_H[n.type])) + 40
+        : 24
+      : (cy - v.y) / v.k;
     const newNodes: WFNode[] = item.images.map((im, i) => ({
       id: newId("image"),
       type: "image",
@@ -1450,8 +1586,14 @@ export function App() {
     const cy = el ? el.clientHeight / 2 : 300;
     const genId = newId("generate");
     const outId = newId("output");
-    const gx = (cx - v.x) / v.k - 160;
-    const gy = (cy - v.y) / v.k - 100;
+    const flow = modeRef.current === "flow";
+    const d0 = docRef.current;
+    const gx = flow ? 24 : (cx - v.x) / v.k - 160;
+    const gy = flow
+      ? d0 && d0.nodes.length > 0
+        ? Math.max(...d0.nodes.map((n) => n.y + NODE_H[n.type])) + 40
+        : 24
+      : (cy - v.y) / v.k - 100;
     const orientation = (["square", "landscape", "portrait"] as const).includes(
       item.orientation as Orientation,
     )
@@ -1494,6 +1636,50 @@ export function App() {
   const nodes = doc?.nodes ?? [];
   const edges = doc?.edges ?? [];
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const orderedNodes = useMemo(
+    () => (doc ? flowOrder(doc.nodes, doc.edges) : []),
+    [doc],
+  );
+
+  /** The interactive body of a node — shared by 自由画布 and 手机模式. */
+  const renderBody = (node: WFNode): ReactNode => {
+    if (node.type === "image") {
+      return (
+        <ImageNodeBody node={node} data={node.data as ImageData} actions={actions} />
+      );
+    }
+    if (node.type === "llm") {
+      return (
+        <LlmNodeBody node={node} data={node.data as LlmData} actions={actions} />
+      );
+    }
+    if (node.type === "generate") {
+      const refThumbs: { url: string; role: string }[] = [];
+      for (const e of edges) {
+        if (e.to !== node.id) continue;
+        const src = nodeById.get(e.from);
+        if (src && src.type === "image") {
+          const d = src.data as ImageData;
+          if (d.url) refThumbs.push({ url: d.url, role: d.role });
+        }
+      }
+      const hasLlm = edges.some(
+        (e) => e.to === node.id && nodeById.get(e.from)?.type === "llm",
+      );
+      return (
+        <GenerateNodeBody
+          node={node}
+          data={node.data as GenerateData}
+          actions={actions}
+          refThumbs={refThumbs}
+          hasLlm={hasLlm}
+        />
+      );
+    }
+    return (
+      <OutputNodeBody node={node} data={node.data as OutputData} actions={actions} />
+    );
+  };
 
   const anchorOut = (n: WFNode) => ({
     x: (n.x + NODE_W[n.type]) * viewport.k + viewport.x,
@@ -1545,6 +1731,33 @@ export function App() {
             </option>
           ))}
         </select>
+        <div
+          className="flex rounded-lg border border-[#2b303c] bg-[#101216] p-1"
+          role="group"
+          aria-label="视图模式"
+        >
+          {(
+            [
+              { v: "flow", label: "手机模式" },
+              { v: "canvas", label: "自由画布" },
+            ] as const
+          ).map((m) => (
+            <button
+              key={m.v}
+              type="button"
+              aria-pressed={viewMode === m.v}
+              className="min-h-11 rounded-md px-4 text-sm"
+              style={
+                viewMode === m.v
+                  ? { background: "#f5b83d", color: "#171207", fontWeight: 700 }
+                  : { color: "#9aa3b2" }
+              }
+              onClick={() => setMode(m.v)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
         <button
           type="button"
           className={toolbarBtn}
@@ -1558,6 +1771,7 @@ export function App() {
           <span className="flex items-center gap-1">
             <input
               aria-label="项目新名称"
+              {...FIELDS.renameProject.name}
               className="w-36 rounded-lg border border-[#2b303c] bg-[#101216] px-2 text-sm"
               value={renameText}
               onChange={(e) => setRenameText(e.target.value)}
@@ -1566,14 +1780,26 @@ export function App() {
               type="button"
               className={toolbarBtn}
               onClick={() => {
-                if (projectId !== null && renameText.trim()) {
-                  renameMutation.mutate({ id: projectId, name: renameText.trim() });
+                if (projectId === null) {
+                  setRenaming(false);
+                  return;
                 }
+                if (!renameText.trim()) {
+                  setRenameError("项目名称不能为空");
+                  return;
+                }
+                setRenameError("");
+                renameMutation.mutate({ id: projectId, name: renameText.trim() });
                 setRenaming(false);
               }}
             >
               保存
             </button>
+            {renameError && (
+              <span className="text-xs text-[#fb7185]" role="alert">
+                {renameError}
+              </span>
+            )}
           </span>
         ) : (
           <button
@@ -1581,6 +1807,7 @@ export function App() {
             className={toolbarBtn}
             onClick={() => {
               setRenameText(currentProject?.name ?? "");
+              setRenameError("");
               setRenaming(true);
             }}
           >
@@ -1625,9 +1852,11 @@ export function App() {
             </span>
           )}
         </span>
-        <button type="button" className={toolbarBtn} onClick={fitView}>
-          适应画布
-        </button>
+        {viewMode === "canvas" && (
+          <button type="button" className={toolbarBtn} onClick={fitView}>
+            适应画布
+          </button>
+        )}
         <button
           type="button"
           className={toolbarBtn}
@@ -1674,7 +1903,7 @@ export function App() {
           {notice}
         </div>
       )}
-      {pendingFrom && (
+      {pendingFrom && viewMode === "canvas" && (
         <div className="z-30 bg-[#1d212a] px-3 py-1.5 text-center font-mono text-xs text-[#f5b83d]">
           连线中：点目标节点左侧端口完成连接，Esc 取消
         </div>
@@ -1682,6 +1911,8 @@ export function App() {
 
       {/* ------------------------------------------------------- canvas */}
       <div className="relative flex-1 overflow-hidden">
+        {viewMode === "canvas" ? (
+        <>
         <div
           ref={containerRef}
           className="canvas-dots absolute inset-0 cursor-grab active:cursor-grabbing"
@@ -1765,56 +1996,17 @@ export function App() {
               height: 1,
             }}
           >
-            {nodes.map((node) => {
-              const refThumbs = ((): { url: string; role: string }[] => {
-                if (node.type !== "generate") return [];
-                const out: { url: string; role: string }[] = [];
-                for (const e of edges) {
-                  if (e.to !== node.id) continue;
-                  const src = nodeById.get(e.from);
-                  if (src && src.type === "image") {
-                    const d = src.data as ImageData;
-                    if (d.url) out.push({ url: d.url, role: d.role });
-                  }
-                }
-                return out;
-              })();
-              const hasLlm =
-                node.type === "generate" &&
-                edges.some(
-                  (e) =>
-                    e.to === node.id &&
-                    nodeById.get(e.from)?.type === "llm",
-                );
-              return (
-                <NodeShell
-                  key={node.id}
-                  node={node}
-                  pendingFrom={pendingFrom}
-                  actions={actions}
-                  onHeaderPointerDown={onHeaderPointerDown}
-                >
-                  {node.type === "image" && (
-                    <ImageNodeBody node={node} data={node.data as ImageData} actions={actions} />
-                  )}
-                  {node.type === "llm" && (
-                    <LlmNodeBody node={node} data={node.data as LlmData} actions={actions} />
-                  )}
-                  {node.type === "generate" && (
-                    <GenerateNodeBody
-                      node={node}
-                      data={node.data as GenerateData}
-                      actions={actions}
-                      refThumbs={refThumbs}
-                      hasLlm={hasLlm}
-                    />
-                  )}
-                  {node.type === "output" && (
-                    <OutputNodeBody node={node} data={node.data as OutputData} actions={actions} />
-                  )}
-                </NodeShell>
-              );
-            })}
+            {nodes.map((node) => (
+              <NodeShell
+                key={node.id}
+                node={node}
+                pendingFrom={pendingFrom}
+                actions={actions}
+                onHeaderPointerDown={onHeaderPointerDown}
+              >
+                {renderBody(node)}
+              </NodeShell>
+            ))}
           </div>
 
           {doc !== null && nodes.length === 0 && (
@@ -1855,6 +2047,67 @@ export function App() {
             ＋
           </button>
         </div>
+        </>
+        ) : (
+          /* ------------------------------------------------ 手机模式：纵向流 */
+          <div className="flow-big absolute inset-0 overflow-y-auto bg-[#101216]">
+            <div className="mx-auto flex w-full max-w-xl flex-col px-3 pb-14 pt-4">
+              {doc === null ? (
+                <p className="py-12 text-center font-mono text-sm text-[#9aa3b2]">
+                  加载画布中…
+                </p>
+              ) : orderedNodes.length === 0 ? (
+                <p className="px-2 py-10 text-center text-sm leading-6 text-[#9aa3b2]">
+                  画布是空的。点上方「＋ 添加节点」放几个 IMAGE 参考图，
+                  连到 LLM 节点整理提示词，再连到「生成」节点出图——
+                  全程由 Muse 执行，不用任何 API Key。
+                </p>
+              ) : (
+                orderedNodes.map((node, i) => (
+                  <div key={node.id} className="flex flex-col">
+                    {i > 0 && (
+                      <div className="flex justify-center py-1.5" aria-hidden="true">
+                        <span className="flex h-9 w-9 items-center justify-center rounded-full border border-[#2b303c] bg-[#1d212a] text-base font-bold text-[#f5b83d]">
+                          ↓
+                        </span>
+                      </div>
+                    )}
+                    <section
+                      aria-label={TYPE_LABEL[node.type]}
+                      className="rounded-2xl border bg-[#171a20] shadow-[0_10px_30px_rgba(0,0,0,0.45)]"
+                      style={{ borderColor: "#2b303c" }}
+                    >
+                      <div
+                        className="flex items-center gap-2 rounded-t-2xl px-4"
+                        style={{ height: 52, background: "#1d212a" }}
+                      >
+                        <span
+                          className="inline-block h-3 w-3 shrink-0 rounded-sm"
+                          style={{ background: TYPE_ACCENT[node.type] }}
+                        />
+                        <span className="text-base font-semibold text-[#e8eaf0]">
+                          {TYPE_LABEL[node.type]}
+                        </span>
+                        <span className="font-mono text-xs text-[#9aa3b2]">
+                          第 {i + 1} 步
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`删除节点 ${TYPE_LABEL[node.type]}`}
+                          className="ml-auto flex h-11 w-11 items-center justify-center rounded text-lg text-[#9aa3b2] hover:bg-[#262b36] hover:text-white"
+                          onClick={() => actions.remove(node.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                      <div className="node-body px-4 py-4">{renderBody(node)}</div>
+                    </section>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
 
         {/* -------------------------------------------------- history */}
         {showHistory && (

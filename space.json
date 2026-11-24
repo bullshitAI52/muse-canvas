@@ -2,7 +2,7 @@
   "entry": "client/dist/index.html",
   "managedCronJobs": [],
   "name": "多图工作流画布",
-  "platformVersion": 28,
+  "platformVersion": 31,
   "runtime": "typescript",
   "slug": "duo-tu-gong-zuo-liu-hua-bu"
 }
